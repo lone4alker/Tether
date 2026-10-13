@@ -1,0 +1,220 @@
+================================================================================
+TETHER - COMPLETE STEP-BY-STEP TESTING GUIDE & COMMANDS CHEAT SHEET
+================================================================================
+This file contains all commands to start, test, generate load, crash, recover,
+and inspect Tether from start to finish.
+
+All PowerShell commands are ready to copy and paste directly on Windows.
+Linux/macOS bash equivalents are also included where helpful.
+================================================================================
+
+
+--------------------------------------------------------------------------------
+STEP 1: START THE ENTIRE STACK (BROKER + PROMETHEUS + GRAFANA)
+--------------------------------------------------------------------------------
+Make sure Docker Desktop is running, then execute:
+
+  docker compose up -d --build
+
+To verify all 3 containers are running:
+
+  docker compose ps
+
+Expected output:
+  tether-broker       Up    0.0.0.0:8080->8080/tcp
+  tether-grafana      Up    0.0.0.0:3000->3000/tcp
+  tether-prometheus   Up    0.0.0.0:9090->9090/tcp
+
+
+--------------------------------------------------------------------------------
+STEP 2: OPEN GRAFANA DASHBOARD IN YOUR BROWSER
+--------------------------------------------------------------------------------
+Open this URL in Chrome / Edge / Firefox:
+
+  http://localhost:3000/d/tether
+
+Tips for the best visualization:
+  - Top right corner: Set time range to "Last 15 minutes" or "Last 30 minutes".
+  - Top right corner: Set refresh rate to "5s" (auto-refresh).
+  - No login or password required (anonymous viewer enabled).
+
+
+--------------------------------------------------------------------------------
+STEP 3: CHECK STACK HEALTH & BASELINE METRICS
+--------------------------------------------------------------------------------
+Run these commands to verify every service is answering:
+
+[PowerShell]
+  # 1. Check Broker metrics:
+  curl.exe -s http://localhost:8080/metrics | Select-String -Pattern "tether_jobs_"
+
+  # 2. Check Prometheus readiness:
+  curl.exe -s http://localhost:9090/-/ready
+
+  # 3. Check Grafana health:
+  curl.exe -s http://localhost:3000/api/health
+
+Expected baseline for fresh start:
+  All job counters and gauges should be 0.
+
+
+--------------------------------------------------------------------------------
+STEP 4: SUBMIT JOBS (AUTOMATIC WORKERS vs MANUAL WORKER FLOW)
+--------------------------------------------------------------------------------
+
+Tether supports multiple named queues. The built-in worker pool listens to
+the "email_job" queue.
+
+OPTION A: Submit to "email_job" (Automatic Worker Processing)
+The background worker pool will automatically poll, lease, and complete it:
+
+[PowerShell]
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email_job/jobs" -ContentType "application/json" -Body '{"name":"send-welcome-email","task_type":"email_job","payload":{"to":"user@test.com"},"max_retries":3}'
+
+
+OPTION B: Submit to "email" (For Manual Worker Testing in Steps 5-7)
+This job stays "pending" until YOU manually pull it as a worker:
+
+[PowerShell]
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs" -ContentType "application/json" -Body '{"name":"send-welcome-email","task_type":"email","payload":{"to":"user@test.com"},"max_retries":3}'
+
+
+--------------------------------------------------------------------------------
+STEP 5: POLL & LEASE A JOB MANUALLY (WORKER FLOW)
+--------------------------------------------------------------------------------
+If you used Option B above, you act as the worker by pulling the pending job:
+
+[PowerShell]
+  Invoke-RestMethod -Method Get -Uri "http://localhost:8080/queues/email/jobs"
+
+Expected response:
+  Returns JSON with:
+  - status: "in_progress"
+  - lease_duration: 30000000000 (30 seconds in nanoseconds)
+
+
+--------------------------------------------------------------------------------
+STEP 6: EXTEND LEASE (HEARTBEAT) FOR LONG TASKS
+--------------------------------------------------------------------------------
+Replace <JOB_ID> with the ID returned from Step 4 or 5:
+
+[PowerShell]
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>/heartbeat"
+
+
+--------------------------------------------------------------------------------
+STEP 7: COMPLETE OR FAIL A JOB MANUALLY
+--------------------------------------------------------------------------------
+
+A) Mark Job as Completed:
+(Note: The broker validates that the "id" in the JSON body matches the URL)
+[PowerShell]
+  Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>" -ContentType "application/json" -Body '{"id":"<JOB_ID>","status":"completed","payload":{"result":"email sent successfully"}}'
+
+B) Report a Failure (triggers retry backoff or DLQ):
+[PowerShell]
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>/fail" -ContentType "application/json" -Body '{"error":"SMTP connection timeout"}'
+
+
+--------------------------------------------------------------------------------
+STEP 8: HOW TO CHECK IF JOBS ARE COMING IN AND PROCESSING
+--------------------------------------------------------------------------------
+Query the Prometheus metrics endpoint directly in PowerShell:
+
+  curl.exe -s http://localhost:8080/metrics | Select-String -Pattern "tether_jobs_"
+
+Key metrics to watch:
+  tether_jobs_submitted_total        -> Total jobs accepted
+  tether_jobs_pending                -> Jobs waiting to be leased (gauge)
+  tether_jobs_leased                 -> Jobs currently held by workers (gauge)
+  tether_jobs_completed_total        -> Jobs finished successfully
+  tether_jobs_attempt_failure_total  -> Total retry attempts
+  tether_jobs_dead_letter_total      -> Jobs moved to DLQ after 3 failures
+  tether_jobs_dlq_size               -> Current Dead Letter Queue size (gauge)
+
+
+--------------------------------------------------------------------------------
+STEP 9: RUN THE AUTOMATED HIGH-VOLUME LOAD GENERATOR
+--------------------------------------------------------------------------------
+Open Terminal 1 and run the load generator:
+
+  go run ./cmd/loadgen -rate 15 -failrate 0.2 -broker http://localhost:8080
+
+What this does:
+  - Submits 15 jobs every second.
+  - 20% (-failrate 0.2) are tagged with simulated poison payloads.
+  - Poison jobs fail, retry with exponential backoff + jitter, then land in DLQ.
+  - Look at Grafana (http://localhost:3000/d/tether):
+    You will see the "pending" curve climb, "leased" hover at 1-3, and "dlq_size" rise!
+
+To stop the load generator at any time:
+  Press Ctrl + C in Terminal 1.
+
+
+--------------------------------------------------------------------------------
+STEP 10: SIMULATE A SERVER CRASH (TESTING CRASH-RECOVERY)
+--------------------------------------------------------------------------------
+While loadgen is running (or right after submitting a few hundred jobs):
+
+Open Terminal 2 and kill the broker container:
+
+  docker compose stop broker
+
+What happens:
+  - The broker process stops instantly.
+  - Look at Grafana: The scrape breaks and lines flatline (broker is dead).
+  - Terminal 1 (loadgen) will start logging send errors because port 8080 is down.
+
+
+--------------------------------------------------------------------------------
+STEP 11: RECOVER FROM THE CRASH (THE WRITE-AHEAD LOG IN ACTION)
+--------------------------------------------------------------------------------
+In Terminal 2, restart the broker container:
+
+  docker compose start broker
+
+What happens internally during recovery:
+  1. The broker reads /data/tether.wal from start to finish.
+  2. Verifies CRC32 checksum of every record.
+  3. Reconstructs all queues in memory.
+  4. Any jobs that were mid-flight (leased) when the crash occurred are
+     reset to "pending" so other workers can process them.
+  5. The Dead Letter Queue retains all its pre-crash contents.
+  6. ZERO JOBS ARE LOST.
+
+Check the restored metrics immediately:
+
+  curl.exe -s http://localhost:8080/metrics | Select-String -Pattern "tether_jobs_"
+
+Look at Grafana:
+  - The graphs come back to life immediately.
+  - The gauges snap back to their exact pre-crash values.
+  - Background workers immediately resume draining the queue down to zero!
+
+
+--------------------------------------------------------------------------------
+STEP 12: INSPECT THE REAL WRITE-AHEAD LOG (WAL) FILE
+--------------------------------------------------------------------------------
+Copy the live binary WAL file from inside the Docker container to your host:
+
+  docker cp tether-broker:/data/tether.wal ./tether.wal
+
+Check its size on disk:
+
+  Get-Item ./tether.wal
+
+Inspect the first few raw records (binary length + CRC32 + JSON):
+
+  Get-Content -Path .\tether.wal -Encoding Byte -TotalCount 64
+
+
+--------------------------------------------------------------------------------
+STEP 13: TEARDOWN & CLEAN RESET
+--------------------------------------------------------------------------------
+
+A) Normal stop (preserves WAL and Prometheus metrics across restarts):
+  docker compose down
+
+B) Full reset (deletes all containers, wipes WAL volume and metric history):
+  docker compose down -v
+================================================================================
