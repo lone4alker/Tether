@@ -45,18 +45,19 @@ TETHER_WAL_PATH=tether.wal TETHER_WORKER_POLL_INTERVAL=1s go run ./cmd/broker
 While the broker is running, open another terminal to submit and manage jobs.
 
 ### Submit a Job
-Submit a new job to a queue (e.g. `email`):
 
-**PowerShell (Recommended on Windows):**
+Tether supports multiple named queues:
+- **`email_job`**: Processed automatically by the broker's built-in background worker pool.
+- **`email`** (or any other name): Stays pending until you pull it manually with Step 2 below.
+
+**Option A: For Automatic Processing (via `email_job`):**
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs" -ContentType "application/json" -Body '{"name":"welcome-email","task_type":"email","payload":{"to":"user@example.com"},"max_retries":3}'
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email_job/jobs" -ContentType "application/json" -Body '{"name":"welcome-email","task_type":"email_job","payload":{"to":"user@example.com"},"max_retries":3}'
 ```
 
-**Bash / Linux / curl:**
-```bash
-curl -X POST http://localhost:8080/queues/email/jobs \
-  -H "Content-Type: application/json" \
-  -d '{"name":"welcome-email","task_type":"email","payload":{"to":"user@example.com"},"max_retries":3}'
+**Option B: For Manual Step-by-Step Testing (via `email`):**
+```powershell
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs" -ContentType "application/json" -Body '{"name":"welcome-email","task_type":"email","payload":{"to":"user@example.com"},"max_retries":3}'
 ```
 **Response:**
 ```json
@@ -115,14 +116,14 @@ When execution succeeds:
 
 **PowerShell:**
 ```powershell
-Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<jobId>" -ContentType "application/json" -Body '{"status":"completed","payload":{"result":"sent"}}'
+Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<jobId>" -ContentType "application/json" -Body '{"id":"<jobId>","status":"completed","payload":{"result":"sent"}}'
 ```
 
 **curl:**
 ```bash
 curl -X PUT http://localhost:8080/queues/email/jobs/<jobId> \
   -H "Content-Type: application/json" \
-  -d '{"status":"completed","payload":{"result":"sent"}}'
+  -d '{"id":"<jobId>","status":"completed","payload":{"result":"sent"}}'
 ```
 
 ---

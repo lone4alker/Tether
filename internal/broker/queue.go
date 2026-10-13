@@ -140,6 +140,14 @@ func (qu *Queue) UpdateJob(queueName string, job models.Job) (models.Job, error)
 						}
 
 						qu.metrics.JobCompleted()
+
+						completedJob := jobs[i]
+						completedJob.Status = job.Status
+						completedJob.CompletedAt = job.CompletedAt
+						completedJob.RetryCount = job.RetryCount
+
+						qu.q[queueName] = slices.Delete(jobs, i, i+1)
+						return completedJob, nil
 					}
 
 					// update the job
