@@ -12,8 +12,8 @@ import (
 	"os"
 	"time"
 
-	"github.com/lone4alker/tether/internal/models"
 	"github.com/google/uuid"
+	"github.com/lone4alker/tether/internal/models"
 )
 
 var LeaseLostErr = errors.New("lease lost")
@@ -33,29 +33,46 @@ const (
 // TETHER_WORKER_POLL_INTERVAL so the crash-recovery GIF stays lively.
 const defaultPollInterval = 30 * time.Second
 
+// defaultHeartbeatInterval is how often a worker renews the lease on the job it
+// is running. It must stay well under the lease duration (30s by default).
+const defaultHeartbeatInterval = 10 * time.Second
+
+// defaultLeaseDuration mirrors the broker's default lease, used when a job
+// arrives without one, to decide when the worker must give the job up.
+const defaultLeaseDuration = 30 * time.Second
+
+// ProcessFunc runs one job. ctx is cancelled when the worker loses the job's
+// lease (or shuts down); a handler should stop promptly when it is. Because
+// delivery is at-least-once, a handler with side effects should also be
+// idempotent on job.Id, e.g. by recording processed IDs.
+type ProcessFunc func(ctx context.Context, job models.Job) error
+
 type Worker struct {
 	Id             uuid.UUID
 	State          WorkerState
 	BrokerEndpoint string
-	Process        func(models.Job) error
+	Process        ProcessFunc
 	JobType        string
 	PollInterval   time.Duration
-	logger         *slog.Logger
+	// HeartbeatInterval defaults to defaultHeartbeatInterval; tests shorten it.
+	HeartbeatInterval time.Duration
+	logger            *slog.Logger
 }
 
-func NewWorker(brokerEndpoint string, proccesFunc func(models.Job) error, jobType string, pollInterval time.Duration) *Worker {
+func NewWorker(brokerEndpoint string, proccesFunc ProcessFunc, jobType string, pollInterval time.Duration) *Worker {
 	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
 	if pollInterval <= 0 {
 		pollInterval = defaultPollInterval
 	}
 	return &Worker{
-		Id:             uuid.New(),
-		State:          Idle,
-		BrokerEndpoint: brokerEndpoint,
-		Process:        proccesFunc,
-		JobType:        jobType,
-		PollInterval:   pollInterval,
-		logger:         logger,
+		Id:                uuid.New(),
+		State:             Idle,
+		BrokerEndpoint:    brokerEndpoint,
+		Process:           proccesFunc,
+		JobType:           jobType,
+		PollInterval:      pollInterval,
+		HeartbeatInterval: defaultHeartbeatInterval,
+		logger:            logger,
 	}
 
 }
@@ -149,6 +166,10 @@ func (w *Worker) updateJobRequest(job models.Job) error {
 
 	if res.StatusCode == http.StatusNotFound {
 		return NotFoundError
+	}
+
+	if res.StatusCode == http.StatusConflict {
+		return LeaseLostErr
 	}
 
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
@@ -248,6 +269,10 @@ func (w *Worker) UpdateFailedJob(job models.Job) error {
 
 	defer res.Body.Close()
 
+	if res.StatusCode == http.StatusConflict {
+		return LeaseLostErr
+	}
+
 	if res.StatusCode < 200 || res.StatusCode >= 300 {
 		return fmt.Errorf("unexpected status: %s", res.Status)
 	}
@@ -262,30 +287,58 @@ func (w *Worker) UpdateFailedJob(job models.Job) error {
 }
 
 func (w *Worker) ProcessJob(job models.Job, stopCh <-chan struct{}) {
+	// ctx is cancelled the moment this worker stops owning the job, so the
+	// handler can stop instead of racing the worker the job was handed to.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	resultCh := make(chan error, 1)
 
 	go func() {
-		resultCh <- w.Process(job)
+		resultCh <- w.Process(ctx, job)
 	}()
 
-	heartBeat := time.NewTicker(10 * time.Second)
+	interval := w.HeartbeatInterval
+	if interval <= 0 {
+		interval = defaultHeartbeatInterval
+	}
+	heartBeat := time.NewTicker(interval)
 	defer heartBeat.Stop()
+
+	leaseDuration := job.LeaseDuration
+	if leaseDuration <= 0 {
+		leaseDuration = defaultLeaseDuration
+	}
+	// Self-fencing: if no heartbeat has been acknowledged for a whole lease
+	// duration, the broker has (or soon will have) reclaimed the job. Give it
+	// up even though the broker could not tell us so (e.g. network partition).
+	lastAck := time.Now()
 
 	for {
 		select {
 		case <-heartBeat.C:
-			if err := w.sendHeartbeat(job); err != nil {
-				if errors.Is(err, LeaseLostErr) {
-					w.logger.Warn("lease lost, abandoning job", "job_id", job.Id, "job_type", w.JobType)
-					return
-				}
-				w.logger.Error("heartbeat failed, will retry next tick", "error", err, "job_id", job.Id, "job_type", w.JobType)
+			err := w.sendHeartbeat(job)
+			if err == nil {
+				lastAck = time.Now()
+				continue
 			}
+			if errors.Is(err, LeaseLostErr) {
+				w.logger.Warn("lease lost, cancelling job", "job_id", job.Id, "job_type", w.JobType)
+				return
+			}
+			if time.Since(lastAck) >= leaseDuration {
+				w.logger.Warn("no heartbeat acknowledged within lease duration, cancelling job",
+					"error", err, "job_id", job.Id, "job_type", w.JobType)
+				return
+			}
+			w.logger.Error("heartbeat failed, will retry next tick", "error", err, "job_id", job.Id, "job_type", w.JobType)
 		case err := <-resultCh:
 			if err != nil {
 				failedErr := w.UpdateFailedJob(job)
 
-				if failedErr != nil {
+				if errors.Is(failedErr, LeaseLostErr) {
+					w.logger.Warn("failure report rejected: lease no longer held", "job_id", job.Id, "job_type", w.JobType)
+				} else if failedErr != nil {
 					w.logger.Error("failed to report job failure to broker", "error", failedErr, "job_id", job.Id, "job_type", w.JobType)
 				}
 				return
@@ -296,7 +349,9 @@ func (w *Worker) ProcessJob(job models.Job, stopCh <-chan struct{}) {
 
 			updateErr := w.updateJobRequest(job)
 
-			if updateErr != nil {
+			if errors.Is(updateErr, LeaseLostErr) {
+				w.logger.Warn("completion rejected: lease no longer held", "job_id", job.Id, "job_type", w.JobType)
+			} else if updateErr != nil {
 				w.logger.Error("failed to update completed job on broker", "error", updateErr, "job_id", job.Id, "job_type", w.JobType)
 			}
 

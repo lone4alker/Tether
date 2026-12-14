@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"log"
 	"log/slog"
@@ -9,10 +10,10 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/joho/godotenv"
 	"github.com/lone4alker/tether/internal/broker"
 	"github.com/lone4alker/tether/internal/models"
 	"github.com/lone4alker/tether/internal/worker"
-	"github.com/joho/godotenv"
 )
 
 func startLeaseChecker(stopCh <-chan struct{}, bs *broker.BrokerServer) {
@@ -78,9 +79,14 @@ func main() {
 	// so the retry -> backoff -> DLQ path can be exercised on demand. A real
 	// worker would fail here on genuinely bad input; this just simulates it.
 	// workDuration keeps a job "in progress" so the leased gauge is visible.
-	p := func(j models.Job) error {
+	p := func(ctx context.Context, j models.Job) error {
 		if workDuration > 0 {
-			time.Sleep(workDuration)
+			select {
+			case <-time.After(workDuration):
+			case <-ctx.Done():
+				// Lease lost: another worker may now own this job. Stop.
+				return ctx.Err()
+			}
 		}
 		if out, _ := j.Payload["_demo_outcome"].(string); out == "fail" {
 			return fmt.Errorf("simulated failure for job %s", j.Id)

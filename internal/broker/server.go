@@ -9,10 +9,10 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lone4alker/tether/internal/metrics"
 	"github.com/lone4alker/tether/internal/models"
 	"github.com/lone4alker/tether/internal/wal"
-	"github.com/google/uuid"
 )
 
 type BrokerServer struct {
@@ -101,6 +101,12 @@ func (bs *BrokerServer) UpdateJob(w http.ResponseWriter, r *http.Request) {
 
 	job, err := bs.queue.UpdateJob(queueName, j)
 	if err != nil {
+		// A stale or missing lease token is a conflict, not a missing job:
+		// the caller's lease is gone and its result must not be applied.
+		if errors.Is(err, ErrLeaseMismatch) || errors.Is(err, ErrJobNotInProgress) {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusNotFound)
 		return
 	}
@@ -134,7 +140,7 @@ func (bs *BrokerServer) LeaseRenewal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	job, err := bs.queue.LeaseRenewal(queueName, j.Id)
+	job, err := bs.queue.LeaseRenewal(queueName, j.Id, j.LeaseToken)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
@@ -167,10 +173,10 @@ func (bs *BrokerServer) FailOrRetryHandler(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
-	job, err := bs.queue.FailOrRetry(id)
+	job, err := bs.queue.FailOrRetry(id, j.LeaseToken)
 
 	if err != nil {
-		if errors.Is(err, ErrJobNotInProgress) {
+		if errors.Is(err, ErrJobNotInProgress) || errors.Is(err, ErrLeaseMismatch) {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		} else {

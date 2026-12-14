@@ -3,7 +3,6 @@ package worker
 import (
 	"time"
 
-	"github.com/lone4alker/tether/internal/models"
 	"github.com/google/uuid"
 )
 
@@ -13,11 +12,11 @@ type WorkerPool struct {
 	workerCount    int
 	brokerEndpoint string
 	jobType        string
-	process        func(models.Job) error
+	process        ProcessFunc
 	pollInterval   time.Duration
 }
 
-func NewWorkerPool(workerCount int, brokerEndpoint string, jobType string, processFunc func(models.Job) error, pollInterval time.Duration) *WorkerPool {
+func NewWorkerPool(workerCount int, brokerEndpoint string, jobType string, processFunc ProcessFunc, pollInterval time.Duration) *WorkerPool {
 	w := make(map[uuid.UUID]*Worker)
 	stopCh := make(chan struct{})
 	return &WorkerPool{

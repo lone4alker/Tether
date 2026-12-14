@@ -85,21 +85,26 @@ STEP 5: POLL & LEASE A JOB MANUALLY (WORKER FLOW)
 If you used Option B above, you act as the worker by pulling the pending job:
 
 [PowerShell]
-  Invoke-RestMethod -Method Get -Uri "http://localhost:8080/queues/email/jobs"
+  $job = Invoke-RestMethod -Method Get -Uri "http://localhost:8080/queues/email/jobs"
+  $job
 
 Expected response:
   Returns JSON with:
   - status: "in_progress"
   - lease_duration: 30000000000 (30 seconds in nanoseconds)
+  - lease_token: a fencing token for THIS lease. Heartbeat, complete and fail
+    must send it back; once the lease expires and the job is reclaimed, the old
+    token is rejected with 409 Conflict so a stale worker cannot touch the job.
 
 
 --------------------------------------------------------------------------------
 STEP 6: EXTEND LEASE (HEARTBEAT) FOR LONG TASKS
 --------------------------------------------------------------------------------
-Replace <JOB_ID> with the ID returned from Step 4 or 5:
+Uses $job from Step 5 (the lease must still be live, i.e. within 30s):
 
 [PowerShell]
-  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>/heartbeat"
+  $lease = @{ id = $job.id; lease_token = $job.lease_token } | ConvertTo-Json
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/$($job.id)/heartbeat" -ContentType "application/json" -Body $lease
 
 
 --------------------------------------------------------------------------------
@@ -107,13 +112,16 @@ STEP 7: COMPLETE OR FAIL A JOB MANUALLY
 --------------------------------------------------------------------------------
 
 A) Mark Job as Completed:
-(Note: The broker validates that the "id" in the JSON body matches the URL)
+(Note: The broker validates that the "id" in the JSON body matches the URL,
+and that lease_token is the job's current lease; otherwise it answers 409.)
 [PowerShell]
-  Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>" -ContentType "application/json" -Body '{"id":"<JOB_ID>","status":"completed","payload":{"result":"email sent successfully"}}'
+  $done = @{ id = $job.id; lease_token = $job.lease_token; status = "completed" } | ConvertTo-Json
+  Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/$($job.id)" -ContentType "application/json" -Body $done
 
 B) Report a Failure (triggers retry backoff or DLQ):
 [PowerShell]
-  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<JOB_ID>/fail" -ContentType "application/json" -Body '{"error":"SMTP connection timeout"}'
+  $lease = @{ id = $job.id; lease_token = $job.lease_token } | ConvertTo-Json
+  Invoke-RestMethod -Method Post -Uri "http://localhost:8080/jobs/$($job.id)/fail" -ContentType "application/json" -Body $lease
 
 
 --------------------------------------------------------------------------------

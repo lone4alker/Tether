@@ -26,7 +26,12 @@ type Job struct {
 	CompletedAt    time.Time      `json:"completed_at"`
 	LeaseDuration  time.Duration  `json:"lease_duration"`
 	LeaseExpiresAt time.Time      `json:"lease_expires_at"`
-	MaxRetries     int            `json:"max_retries"`
-	RetryCount     int            `json:"retry_count"`
-	NextRunAt      time.Time      `json:"next_run_at"`
+	// LeaseToken is a fencing token: a fresh value is issued every time the
+	// job is leased, and heartbeat/complete/fail must echo it back. A worker
+	// whose lease expired holds an old token, so the broker rejects its calls
+	// once the job has been reclaimed or re-leased to someone else.
+	LeaseToken int64     `json:"lease_token"`
+	MaxRetries int       `json:"max_retries"`
+	RetryCount int       `json:"retry_count"`
+	NextRunAt  time.Time `json:"next_run_at"`
 }

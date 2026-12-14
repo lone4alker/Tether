@@ -48,16 +48,16 @@ func TestMetricsWiring(t *testing.T) {
 		{
 			name: "submit, lease, complete",
 			run: func(t *testing.T, q *Queue, jobID uuid.UUID) {
-				leaseOne(t, q, queueName)
-				completeOne(t, q, queueName, jobID)
+				token := leaseOne(t, q, queueName)
+				completeOne(t, q, queueName, jobID, token)
 			},
 			want: metrics.Snapshot{Submitted: 1, Completed: 1},
 		},
 		{
 			name: "submit, lease, retry (retries remain)",
 			run: func(t *testing.T, q *Queue, jobID uuid.UUID) {
-				leaseOne(t, q, queueName)
-				if _, err := q.FailOrRetry(jobID); err != nil {
+				token := leaseOne(t, q, queueName)
+				if _, err := q.FailOrRetry(jobID, token); err != nil {
 					t.Fatalf("FailOrRetry: %v", err)
 				}
 			},
@@ -67,8 +67,8 @@ func TestMetricsWiring(t *testing.T) {
 		{
 			name: "submit, lease, dead-letter (out of retries)",
 			run: func(t *testing.T, q *Queue, jobID uuid.UUID) {
-				leaseOne(t, q, queueName)
-				if _, err := q.FailOrRetry(jobID); err != nil {
+				token := leaseOne(t, q, queueName)
+				if _, err := q.FailOrRetry(jobID, token); err != nil {
 					t.Fatalf("FailOrRetry: %v", err)
 				}
 			},
@@ -109,18 +109,21 @@ func TestMetricsWiring(t *testing.T) {
 	}
 }
 
-// leaseOne requests a job and fails the test if none was available.
-func leaseOne(t *testing.T, q *Queue, queueName string) {
+// leaseOne requests a job, fails the test if none was available, and returns
+// the lease token the holder must present to complete or fail it.
+func leaseOne(t *testing.T, q *Queue, queueName string) int64 {
 	t.Helper()
-	if _, err := q.RequestJob(queueName); err != nil {
+	job, err := q.RequestJob(queueName)
+	if err != nil {
 		t.Fatalf("RequestJob: %v", err)
 	}
+	return job.LeaseToken
 }
 
 // completeOne marks a leased job completed via UpdateJob.
-func completeOne(t *testing.T, q *Queue, queueName string, jobID uuid.UUID) {
+func completeOne(t *testing.T, q *Queue, queueName string, jobID uuid.UUID, token int64) {
 	t.Helper()
-	done := models.Job{Id: jobID, Status: models.StatusCompleted}
+	done := models.Job{Id: jobID, Status: models.StatusCompleted, LeaseToken: token}
 	if _, err := q.UpdateJob(queueName, done); err != nil {
 		t.Fatalf("UpdateJob: %v", err)
 	}
@@ -148,10 +151,11 @@ func TestRecoverRestoresGauges(t *testing.T) {
 	if err := q1.AddJob(queueName, dead); err != nil {
 		t.Fatalf("AddJob dead: %v", err)
 	}
-	if _, err := q1.RequestJob(queueName); err != nil {
+	leased, err := q1.RequestJob(queueName)
+	if err != nil {
 		t.Fatalf("RequestJob: %v", err)
 	}
-	if _, err := q1.FailOrRetry(dead.Id); err != nil {
+	if _, err := q1.FailOrRetry(dead.Id, leased.LeaseToken); err != nil {
 		t.Fatalf("FailOrRetry: %v", err)
 	}
 

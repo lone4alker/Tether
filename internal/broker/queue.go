@@ -10,10 +10,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/lone4alker/tether/internal/metrics"
 	"github.com/lone4alker/tether/internal/models"
 	"github.com/lone4alker/tether/internal/wal"
-	"github.com/google/uuid"
 )
 
 var ErrJobNotFound = errors.New("No Job found in Queue")
@@ -22,22 +22,32 @@ var ErrEmptyQueue = errors.New("queue is empty")
 var ErrJobNotInProgress = errors.New("job is not in progress")
 var ErrNoJobAvailable = errors.New("No Jobs Available")
 
+// ErrLeaseMismatch means the caller's lease token is not the job's current
+// one: its lease expired and the job was reclaimed or leased to another worker.
+var ErrLeaseMismatch = errors.New("lease token does not match the current lease")
+
 type Queue struct {
 	q       map[string][]models.Job
 	dlq     map[string][]models.Job
 	mu      sync.RWMutex
 	wal     *wal.WAL
 	metrics *metrics.Metrics
+
+	// leaseSeq issues fencing tokens. It is seeded from the wall clock so
+	// tokens keep increasing across restarts (leases are not in the WAL), and a
+	// token handed out before a crash can never match one issued after it.
+	leaseSeq int64
 }
 
 func NewQueue(w *wal.WAL, m *metrics.Metrics) *Queue {
 	q := make(map[string][]models.Job)
 	dq := make(map[string][]models.Job)
 	return &Queue{
-		q:       q,
-		dlq:     dq,
-		wal:     w,
-		metrics: m,
+		q:        q,
+		dlq:      dq,
+		wal:      w,
+		metrics:  m,
+		leaseSeq: time.Now().UnixNano(),
 	}
 }
 
@@ -101,6 +111,8 @@ func (qu *Queue) RequestJob(queueName string) (models.Job, error) {
 						jobs[i].LeaseDuration = 30 * time.Second // this is a sample time
 					}
 					jobs[i].LeaseExpiresAt = now.Add(jobs[i].LeaseDuration)
+					qu.leaseSeq++
+					jobs[i].LeaseToken = qu.leaseSeq
 
 					qu.metrics.JobLeased()
 
@@ -111,6 +123,18 @@ func (qu *Queue) RequestJob(queueName string) (models.Job, error) {
 
 	}
 	return j, ErrNoJobAvailable
+}
+
+// checkLease reports whether token is the live lease on job. Only the worker
+// holding the current lease may heartbeat, complete or fail a job.
+func checkLease(job *models.Job, token int64) error {
+	if job.Status != models.StatusInProgress {
+		return ErrJobNotInProgress
+	}
+	if token == 0 || token != job.LeaseToken {
+		return ErrLeaseMismatch
+	}
+	return nil
 }
 
 // update job
@@ -126,6 +150,10 @@ func (qu *Queue) UpdateJob(queueName string, job models.Job) (models.Job, error)
 		} else {
 			for i := range jobs {
 				if jobs[i].Id == job.Id {
+					if err := checkLease(&jobs[i], job.LeaseToken); err != nil {
+						return j, err
+					}
+
 					// log jobs which are completed to WAL
 					if job.Status == models.StatusCompleted {
 						rec, err := wal.NewRecord(wal.RecordDone, wal.JobDonePayload{JobID: job.Id, QueueName: queueName})
@@ -165,6 +193,10 @@ func (qu *Queue) UpdateJob(queueName string, job models.Job) (models.Job, error)
 }
 
 func applyFailOrRetry(job *models.Job) bool {
+	// The lease ends either way: invalidate the token so the worker that
+	// held it can no longer heartbeat, complete or fail this job.
+	job.LeaseToken = 0
+
 	if job.RetryCount >= job.MaxRetries {
 		job.Status = models.StatusFailed
 		return true
@@ -269,7 +301,7 @@ func (qu *Queue) CheckForExpiredLeases() {
 }
 
 // lease renewal method
-func (qu *Queue) LeaseRenewal(queueName string, jobID uuid.UUID) (models.Job, error) {
+func (qu *Queue) LeaseRenewal(queueName string, jobID uuid.UUID, token int64) (models.Job, error) {
 	qu.mu.Lock()
 	defer qu.mu.Unlock()
 	// find the job
@@ -282,13 +314,14 @@ func (qu *Queue) LeaseRenewal(queueName string, jobID uuid.UUID) (models.Job, er
 		} else {
 			for i := range jobs {
 				if jobs[i].Id == jobID {
-					if jobs[i].Status == models.StatusInProgress {
-						jobs[i].LeaseExpiresAt = time.Now().Add(jobs[i].LeaseDuration)
-						return jobs[i], nil
-					} else {
+					if jobs[i].Status != models.StatusInProgress {
 						return j, ErrLeaseNotRenewable
-
 					}
+					if token == 0 || token != jobs[i].LeaseToken {
+						return j, ErrLeaseMismatch
+					}
+					jobs[i].LeaseExpiresAt = time.Now().Add(jobs[i].LeaseDuration)
+					return jobs[i], nil
 				}
 			}
 			return j, errors.New("Job with ID: " + jobID.String() + " not found in Queue")
@@ -299,15 +332,15 @@ func (qu *Queue) LeaseRenewal(queueName string, jobID uuid.UUID) (models.Job, er
 
 }
 
-func (qu *Queue) FailOrRetry(jobID uuid.UUID) (*models.Job, error) {
+func (qu *Queue) FailOrRetry(jobID uuid.UUID, token int64) (*models.Job, error) {
 	qu.mu.Lock()
 	defer qu.mu.Unlock()
 
 	for k, jobs := range qu.q {
 		for i := range jobs {
 			if jobs[i].Id == jobID {
-				if jobs[i].Status != models.StatusInProgress {
-					return nil, ErrJobNotInProgress
+				if err := checkLease(&jobs[i], token); err != nil {
+					return nil, err
 				}
 				updated := jobs[i]
 				dead := applyFailOrRetry(&updated)
@@ -401,6 +434,7 @@ func (qu *Queue) RedriveJob(queueName string, jobId uuid.UUID) (models.Job, erro
 			dlqJobs[i].Status = models.StatusPending
 			dlqJobs[i].RetryCount = 0
 			dlqJobs[i].NextRunAt = time.Time{}
+			dlqJobs[i].LeaseToken = 0
 
 			redriveJob := dlqJobs[i]
 			qu.q[queueName] = append(qu.q[queueName], redriveJob)
@@ -523,6 +557,7 @@ func (qu *Queue) Recover() error {
 			for i := range qJobs {
 				if qJobs[i].Id == p.JobID {
 					job := qJobs[i]
+					job.Status = models.StatusFailed
 					qu.q[p.QueueName] = slices.Delete(qJobs, i, i+1)
 					qu.dlq[p.QueueName] = append(qu.dlq[p.QueueName], job)
 					break
@@ -544,7 +579,12 @@ func (qu *Queue) Recover() error {
 
 			for i := range dlqJobs {
 				if dlqJobs[i].Id == p.JobID {
+					// Mirror RedriveJob: a redriven job starts over with a
+					// fresh retry budget and no backoff.
 					job := dlqJobs[i]
+					job.Status = models.StatusPending
+					job.RetryCount = 0
+					job.NextRunAt = time.Time{}
 					qu.q[p.QueueName] = append(qu.q[p.QueueName], job)
 					qu.dlq[p.QueueName] = slices.Delete(dlqJobs, i, i+1)
 					break
@@ -582,6 +622,7 @@ func (qu *Queue) Recover() error {
 				qu.q[queueName][i].LeaseExpiresAt = time.Time{}
 				qu.q[queueName][i].StartedAt = time.Time{}
 			}
+			qu.q[queueName][i].LeaseToken = 0
 		}
 	}
 

@@ -90,9 +90,12 @@ curl -X GET http://localhost:8080/queues/email/jobs
   "id": "e838933b-8d19-4cb3-a55e-f007e8a93e36",
   "name": "welcome-email",
   "status": "in_progress",
-  "lease_duration": "30s"
+  "lease_duration": 30000000000,
+  "lease_token": 1765678901234567890
 }
 ```
+
+`lease_token` is a fencing token for this lease. Heartbeat, complete and fail must send it back. If the lease expires and the job is reclaimed or leased to another worker, the old token is rejected with **409 Conflict**, so a stale worker cannot extend, complete or fail a job it no longer owns.
 
 ---
 
@@ -101,12 +104,14 @@ For long-running tasks, workers can extend the lease before it expires:
 
 **PowerShell:**
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<jobId>/heartbeat"
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<jobId>/heartbeat" -ContentType "application/json" -Body '{"id":"<jobId>","lease_token":<leaseToken>}'
 ```
 
 **curl:**
 ```bash
-curl -X POST http://localhost:8080/queues/email/jobs/<jobId>/heartbeat
+curl -X POST http://localhost:8080/queues/email/jobs/<jobId>/heartbeat \
+  -H "Content-Type: application/json" \
+  -d '{"id":"<jobId>","lease_token":<leaseToken>}'
 ```
 
 ---
@@ -116,14 +121,14 @@ When execution succeeds:
 
 **PowerShell:**
 ```powershell
-Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<jobId>" -ContentType "application/json" -Body '{"id":"<jobId>","status":"completed","payload":{"result":"sent"}}'
+Invoke-RestMethod -Method Put -Uri "http://localhost:8080/queues/email/jobs/<jobId>" -ContentType "application/json" -Body '{"id":"<jobId>","lease_token":<leaseToken>,"status":"completed","payload":{"result":"sent"}}'
 ```
 
 **curl:**
 ```bash
 curl -X PUT http://localhost:8080/queues/email/jobs/<jobId> \
   -H "Content-Type: application/json" \
-  -d '{"id":"<jobId>","status":"completed","payload":{"result":"sent"}}'
+  -d '{"id":"<jobId>","lease_token":<leaseToken>,"status":"completed","payload":{"result":"sent"}}'
 ```
 
 ---
@@ -133,14 +138,14 @@ If a job fails, report failure. Tether will automatically calculate backoff, inc
 
 **PowerShell:**
 ```powershell
-Invoke-RestMethod -Method Post -Uri "http://localhost:8080/queues/email/jobs/<jobId>/fail" -ContentType "application/json" -Body '{"error":"SMTP server timeout"}'
+Invoke-RestMethod -Method Post -Uri "http://localhost:8080/jobs/<jobId>/fail" -ContentType "application/json" -Body '{"id":"<jobId>","lease_token":<leaseToken>}'
 ```
 
 **curl:**
 ```bash
-curl -X POST http://localhost:8080/queues/email/jobs/<jobId>/fail \
+curl -X POST http://localhost:8080/jobs/<jobId>/fail \
   -H "Content-Type: application/json" \
-  -d '{"error":"SMTP server timeout"}'
+  -d '{"id":"<jobId>","lease_token":<leaseToken>}'
 ```
 
 ---
