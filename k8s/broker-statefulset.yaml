@@ -23,7 +23,7 @@ spec:
         fsGroup: 65532
       containers:
         - name: broker
-          image: ghcr.io/lone4alker/tether:321fc1ec93eb831bcfa0b81579bc935fc71ac67f
+          image: ghcr.io/lone4alker/tether:ff4eaceaca02f01e894ab99acac87a8296f9ce04
           imagePullPolicy: Always
           ports:
             - containerPort: 8080
