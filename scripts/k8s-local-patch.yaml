@@ -1,0 +1,18 @@
+# Local Kubernetes overrides for the broker StatefulSet (Docker Desktop).
+# Applied with:  kubectl patch statefulset tether-broker --patch-file scripts/k8s-local-patch.yaml
+# - runs the image built locally (docker build -t tether-broker:local .) instead of
+#   the private GHCR image, without trying to pull it from a registry
+# - sets demo-speed workers (poll every 500ms, 400ms of simulated work per job)
+# Kept outside k8s/ on purpose: "kubectl apply -f k8s/" must not pick it up.
+spec:
+  template:
+    spec:
+      containers:
+        - name: broker
+          image: tether-broker:local
+          imagePullPolicy: IfNotPresent
+          env:
+            - name: TETHER_WORKER_POLL_INTERVAL
+              value: "500ms"
+            - name: TETHER_DEMO_WORK_DURATION
+              value: "400ms"
